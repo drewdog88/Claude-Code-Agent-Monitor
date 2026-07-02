@@ -575,12 +575,19 @@ export function Run() {
       .cwds()
       .then((r) => {
         setCwdSuggestions(r.items);
-        // Pre-fill cwd with the dashboard's cwd so the user can see exactly
-        // where the run will spawn. They can change it; we just don't want
-        // an invisible default.
+        // Pre-fill cwd with the user's home directory rather than the
+        // dashboard's own project root. Spawning a run in the dashboard repo
+        // makes the CLI auto-load that project's agentic context
+        // (.claude/agents, .claude/skills, .claude/rules, CLAUDE.md,
+        // .mcp.json, ...), which is almost never intended for an ad-hoc run
+        // and can noticeably inflate the initial request. Fall back to the
+        // dashboard cwd if no "home" suggestion is available; the user can
+        // still override via the picker.
+        const home = r.items.find((s) => s.kind === "home");
         const dashboard = r.items.find((s) => s.kind === "dashboard");
-        if (dashboard) {
-          setCwd((current) => current || dashboard.path);
+        const preferred = home || dashboard;
+        if (preferred) {
+          setCwd((current) => current || preferred.path);
         }
       })
       .catch(() => undefined);
@@ -2776,7 +2783,7 @@ function CwdAutocomplete({
 
   // Group suggestions by kind preserving fixed order
   const groups = useMemo(() => {
-    const order: CwdSuggestion["kind"][] = ["dashboard", "home", "recent"];
+    const order: CwdSuggestion["kind"][] = ["home", "dashboard", "recent"];
     return order
       .map((kind) => ({ kind, items: filtered.filter((s) => s.kind === kind) }))
       .filter((g) => g.items.length > 0);
