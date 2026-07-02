@@ -142,8 +142,9 @@ function getMainAgent(sessionId) {
  *   - the hook fallback "Session <id8>"
  *   - the import-history fallbacks derived from cwd ("<folder>", "<folder> -
  *     <id8>", "<folder> (<slug>)")
- * Such names are safe to overwrite with a transcript-derived ai-title; a real
- * user-chosen name is not.
+ * Such names are safe to overwrite with a transcript-derived ai-title or a
+ * session descriptor; a real user-chosen name is not. `cwd` is optional —
+ * callers that omit it simply skip the cwd-derived fallbacks.
  */
 function isAutoSessionName(name, sessionId, cwd) {
   if (!name || !name.trim()) return true;
@@ -155,6 +156,51 @@ function isAutoSessionName(name, sessionId, cwd) {
     }
   }
   return false;
+}
+function isAutoMainAgentName(name, sessionId) {
+  if (!name) return true;
+  const short = sessionId.slice(0, 8);
+  return (
+    name === `Main Agent — Session ${short}` ||
+    name === `Main Agent - Session ${short}` ||
+    name === "Main Agent"
+  );
+}
+
+/** Collapse internal whitespace and truncate. Keeps Kanban tile readable. */
+function buildSessionDescriptor(text, maxLen = 80) {
+  if (typeof text !== "string") return null;
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen - 1) + "…" : cleaned;
+}
+
+/** Apply a freshly-captured descriptor to session.name and the main agent's
+ *  name + task, but only if those fields still hold the auto-generated
+ *  placeholder. Idempotent: subsequent calls with the same descriptor are
+ *  no-ops. Broadcasts only when a row actually changed. */
+function applySessionDescriptor(sessionId, descriptor) {
+  if (!descriptor) return;
+  const sess = stmts.getSession.get(sessionId);
+  if (sess && isAutoSessionName(sess.name, sessionId, sess.cwd)) {
+    stmts.updateSession.run(descriptor, null, null, null, sessionId);
+    const refreshed = stmts.getSession.get(sessionId);
+    if (refreshed) broadcast("session_updated", refreshed);
+  }
+  const mainAgentId = `${sessionId}-main`;
+  const main = stmts.getAgent.get(mainAgentId);
+  if (main) {
+    const newName = isAutoMainAgentName(main.name, sessionId) ? `Main Agent — ${descriptor}` : null;
+    const newTask = main.task ? null : descriptor;
+    if (newName || newTask) {
+      // updateAgent writes current_tool verbatim (not COALESCE), so pass the
+      // existing value through — otherwise applying a descriptor mid-turn would
+      // wipe an in-flight tool call (PreToolUse had just set it).
+      stmts.updateAgent.run(newName, null, newTask, main.current_tool, null, null, mainAgentId);
+      const refreshed = stmts.getAgent.get(mainAgentId);
+      if (refreshed) broadcast("agent_updated", refreshed);
+    }
+  }
 }
 
 /**
@@ -536,6 +582,11 @@ const processEvent = db.transaction((hookType, data) => {
         stmts.updateAgent.run(null, "working", null, null, null, null, mainAgentId);
         broadcast("agent_updated", stmts.getAgent.get(mainAgentId));
       }
+      // Capture the prompt text as a Kanban descriptor so the session card
+      // shows what the user actually asked, not just "Main Agent <id>".
+      // Idempotent — only overwrites the auto-generated placeholder name.
+      const descriptor = buildSessionDescriptor(data.prompt);
+      if (descriptor) applySessionDescriptor(sessionId, descriptor);
       break;
     }
 
@@ -582,7 +633,7 @@ const processEvent = db.transaction((hookType, data) => {
   if (data.transcript_path) {
     const result = transcriptCache.extract(data.transcript_path);
     if (result) {
-      const { tokensByModel, compaction, latestModel } = result;
+      const { tokensByModel, compaction, latestModel, firstUserMessage } = result;
 
       // Keep session.model in sync with the user's *current* model — the
       // transcript's most recent assistant entry is the source of truth, since
@@ -598,9 +649,22 @@ const processEvent = db.transaction((hookType, data) => {
       }
 
       // Keep the displayed session name in sync with the transcript title
-      // (set via /rename, `claude -n`, or the auto ai-title). Re-read the row
-      // so we see any name set earlier in this same transaction.
+      // (set via /rename, `claude -n`, or the auto ai-title). A meaningful
+      // title takes precedence over the raw first-user-message descriptor, so
+      // this runs first; the descriptor backfill below only fires when the
+      // name is still an auto-generated placeholder.
       syncSessionName(stmts.getSession.get(sessionId), result);
+
+      // Backfill Kanban descriptor for sessions that started before the
+      // UserPromptSubmit hook captured one — including sessions imported
+      // from existing JSONL transcripts. applySessionDescriptor is idempotent
+      // and only overwrites the auto-generated placeholder (so a custom/ai
+      // title applied above is never clobbered), making it safe to run on
+      // every transcript-bearing hook event.
+      if (firstUserMessage) {
+        const descriptor = buildSessionDescriptor(firstUserMessage);
+        if (descriptor) applySessionDescriptor(sessionId, descriptor);
+      }
 
       // Register compaction agents and events.
       // Each isCompactSummary entry in the JSONL = one compaction that occurred.

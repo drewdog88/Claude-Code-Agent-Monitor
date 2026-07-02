@@ -123,6 +123,7 @@ class TranscriptCache {
             thinkingBlockCount: merged.thinkingBlockCount || 0,
             usageExtras: hasUsageExtras ? merged.usageExtras : null,
             latestModel: merged.latestModel || null,
+            firstUserMessage: merged.firstUserMessage || null,
             customTitle: merged.customTitle || null,
             aiTitle: merged.aiTitle || null,
             lastInterruptTs: merged.lastInterruptTs || null,
@@ -137,6 +138,7 @@ class TranscriptCache {
             !result.thinkingBlockCount &&
             !result.usageExtras &&
             !result.latestModel &&
+            !result.firstUserMessage &&
             !result.customTitle &&
             !result.aiTitle &&
             !result.lastInterruptTs &&
@@ -320,6 +322,10 @@ class TranscriptCache {
       // the user's *current* model — used downstream to keep session.model in
       // sync when the user invokes /model mid-session.
       latestModel: null,
+      // First user message text — the most useful one-line descriptor of
+      // "what is this session doing". Captured once and never overwritten
+      // even on incremental reads (the merge logic prefers cached.firstUserMessage).
+      firstUserMessage: null,
       // Track the latest human-readable session title. Two sources, both
       // append-only metadata lines: `custom-title` (explicit /rename, claude
       // -n, picker Ctrl+R) and `ai-title` (auto-generated / plan-accept).
@@ -382,6 +388,19 @@ class TranscriptCache {
     if ((entry.type === "assistant" || entry.type === "user") && entry.timestamp) {
       if (!state.lastTurnTs || entry.timestamp > state.lastTurnTs)
         state.lastTurnTs = entry.timestamp;
+    }
+
+    // First user message — the literal text of the user's first prompt in
+    // the session. Used as a Kanban descriptor so the card shows what the
+    // session is actually about, not just "Main Agent <session-id>". Capture
+    // once, never overwrite. Skip tool_result entries (those carry role:user
+    // but represent tool output, not the human's input).
+    if (!state.firstUserMessage) {
+      const m = entry.message || entry;
+      if (m && m.role === "user") {
+        const text = this._extractUserText(m.content);
+        if (text) state.firstUserMessage = text.slice(0, 200);
+      }
     }
 
     if (entry.isCompactSummary) {
@@ -464,6 +483,24 @@ class TranscriptCache {
     }
   }
 
+  /** Extract human-typed text from a transcript user-message content field.
+   *  Handles both shapes: a plain string, or an array of content blocks where
+   *  text blocks have {type:"text", text:...}. Tool-result blocks are skipped
+   *  (they have type:"tool_result" and represent tool output, not user input). */
+  _extractUserText(content) {
+    if (typeof content === "string") return content.trim() || null;
+    if (!Array.isArray(content)) return null;
+    const parts = [];
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text" && typeof block.text === "string") {
+        parts.push(block.text);
+      }
+    }
+    const joined = parts.join(" ").trim();
+    return joined || null;
+  }
+
   _finalizeState(state) {
     const hasTokens = Object.keys(state.tokensByModel).length > 0;
     const hasErrors = state.errors.length > 0;
@@ -480,6 +517,7 @@ class TranscriptCache {
       !state.thinkingBlockCount &&
       !hasUsageExtras &&
       !state.latestModel &&
+      !state.firstUserMessage &&
       !state.customTitle &&
       !state.aiTitle &&
       !state.lastInterruptTs &&
@@ -510,6 +548,7 @@ class TranscriptCache {
       thinkingBlockCount: state.thinkingBlockCount,
       usageExtras: serializedExtras,
       latestModel: state.latestModel,
+      firstUserMessage: state.firstUserMessage,
       customTitle: state.customTitle,
       aiTitle: state.aiTitle,
       lastInterruptTs: state.lastInterruptTs,
@@ -613,6 +652,12 @@ class TranscriptCache {
     const latestModel =
       (incremental && incremental.latestModel) || cached.result?.latestModel || null;
 
+    // First user message is sticky — whichever side captured it first wins.
+    // Never overwrite once set. Reads from cached.result.* like every other
+    // merged field.
+    const firstUserMessage =
+      cached.result?.firstUserMessage || (incremental && incremental.firstUserMessage) || null;
+
     // Same append-only logic for the session titles: the newest title line in
     // the incremental chunk wins, else keep what was cached.
     const customTitle =
@@ -634,6 +679,7 @@ class TranscriptCache {
       thinkingBlockCount,
       usageExtras,
       latestModel,
+      firstUserMessage,
       customTitle,
       aiTitle,
       lastInterruptTs,
